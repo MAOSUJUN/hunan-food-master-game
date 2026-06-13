@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>🌶️ 辣椒炒肉 - 手势烹饪游戏</title>
+    <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #2c3e50;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            font-family: 'Microsoft YaHei', 'PingFang SC', sans-serif;
+        }
+        #game-container {
+            border-radius: 16px;
+            overflow: hidden;
+            box-shadow: 0 8px 40px rgba(0,0,0,0.5);
+        }
+        #inputVideo { display: none; }
+        #gesture-indicator {
+            position: fixed;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(0,0,0,0.75);
+            color: #ffd700;
+            padding: 8px 24px;
+            border-radius: 20px;
+            font-size: 14px;
+            z-index: 1000;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+    <div id="game-container"></div>
+    <div id="gesture-indicator">🎮 摄像头初始化中...</div>
+    <video id="inputVideo" autoplay playsinline></video>
+
+    <!-- ML Gesture Bridge -->
+    <script>
+    // ===== MLGestureBridge - 完整手势检测逻辑 =====
+    const NUM_FRAMES = 16;
+    const IMAGE_SIZE = 224;
+    const CLASSES = ['切菜', '搅拌', '颠锅', '抓取', '倒入', '点击'];
+
+    let session = null;
+    let isModelLoaded = false;
+    let lastInferTime = 0;
+    let bufferLandmarks = [];
+    let bufferImages = [];
+    let bufferRules = [];
+    let landmarkHistory = [];
+
+    const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = IMAGE_SIZE;
+    cropCanvas.height = IMAGE_SIZE;
+    const cropCtx = cropCanvas.getContext('2d');
+
+    const DEBUG = false;
+    let inferCount = 0;
+
+    // Global gesture state for game
+    window.currentGesture = '点击';
+    window.gestureConfidence = 0;
+    window.gestureStable = '点击';
+    window.gestureStableFrames = 0;
+    window.gestureJustChanged = false;
+    window.gestureJustChangedName = '';
+
+    // Gesture stability tracking
+    let gestureStableCounter = {};
+    const STABILITY_THRESHOLD = 5;
+
+    function updateGestureState(className, confidence) {
+        window.gestureConfidence = confidence;
+        window.gestureJustChanged = false;
+
+        if (className !== window.currentGesture) {
+            gestureStableCounter[className] = (gestureStableCounter[className] || 0) + 1;
+            gestureStableCounter[window.currentGesture] = 0;
+            if (gestureStableCounter[className] >= STABILITY_THRESHOLD) {
+                window.gestureJustChangedName = className;
+                window.gestureJustChanged = true;
+                window.gestureStable = className;
+                gestureStableCounter = {};
+                gestureStableCounter[className] = STABILITY_THRESHOLD;
+            }
+            window.currentGesture = className;
+        } else {
+            gestureStableCounter[className] = (gestureStableCounter[className] || 0) + 1;
+            if (gestureStableCounter[className] >= STABILITY_THRESHOLD) {
+                window.gestureStable = className;
+            }
+        }
+
+        const indicator = document.getElementById('gesture-indicator');
+        if (indicator) {
+            indicator.innerText = `🤚 ${className} (${(confidence*100).toFixed(0)}%) | 稳定: ${window.gestureStable}`;
+        }
+    }
+
+    function vec3Sub(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+    function vec3Dot(a, b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+    function vec3Norm(a) { return Math.sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]); }
+    function vec3Div(a, s) { return [a[0]/s, a[1]/s, a[2]/s]; }
+    function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+    function calculateFingerCurvature(lm) {
+        const fingerIndices = [[1,2,3,4],[5,6,7,8],[9,10,11,12],[13,14,15,16],[17,18,19,20]];
+        const curvatures = [];
+        for (const indices of fingerIndices) {
+            const mcp = lm[indices[0]], pip = lm[indices[1]], dip = lm[indices[2]], tip = lm[indices[3]];
+            const vec1 = vec3Sub(pip, mcp), vec2 = vec3Sub(tip, dip);
+            const n1 = vec3Norm(vec1), n2 = vec3Norm(vec2);
+            if (n1 < 1e-6 || n2 < 1e-6) { curvatures.push(0.0); continue; }
+            let cosAngle = vec3Dot(vec1, vec2) / (n1 * n2);
+            cosAngle = clamp(cosAngle, -1, 1);
+            curvatures.push(1.0 - (Math.acos(cosAngle) / Math.PI));
+        }
+        return curvatures;
+    }
+
+    function calculateFingertipDistances(lm) {
+        const palmIndices = [0,5,9,13,17], palmCenter = [0,0,0];
+        for (const i of palmIndices) { palmCenter[0]+=lm[i][0]; palmCenter[1]+=lm[i][1]; palmCenter[2]+=lm[i][2]; }
+        palmCenter[0]/=5; palmCenter[1]/=5; palmCenter[2]/=5;
+        const tipIndices = [4,8,12,16,20];
+        const distances = tipIndices.map(i => vec3Norm(vec3Sub(lm[i], palmCenter)));
+        const maxDist = Math.max(...distances) || 1.0;
+        return distances.map(d => d / maxDist);
+    }
+
+    function calculateFingerExtended(lm) {
+        const tips = [4,8,12,16,20], pips = [3,6,10,14,18];
+        return tips.map((t,i) => lm[t][1] < lm[pips[i]][1] ? 1.0 : 0.0);
+    }
+
+    function calculatePalmOrientation(lm) {
+        const direction = vec3Sub(lm[9], lm[0]), norm = vec3Norm(direction);
+        if (norm < 1e-6) return [0,0,0];
+        return vec3Div(direction, norm);
+    }
+
+    function calculateFingerSpreads(lm) {
+        const tipIndices = [4,8,12,16,20], spreads = [];
+        for (let i=0;i<tipIndices.length-1;i++) spreads.push(vec3Norm(vec3Sub(lm[tipIndices[i]], lm[tipIndices[i+1]])));
+        const maxSpread = Math.max(...spreads) || 1.0;
+        return spreads.map(s=>s/maxSpread);
+    }
+
+    function calculateGrabbingFeatures(lm) {
+        const tipIndices=[4,8,12,16,20], fingertips=tipIndices.map(i=>lm[i]);
+        const dists=[];
+        for(let i=0;i<fingertips.length;i++) for(let j=i+1;j<fingertips.length;j++) dists.push(vec3Norm(vec3Sub(fingertips[i],fingertips[j])));
+        const avgDist=dists.reduce((a,b)=>a+b,0)/dists.length;
+        const curvatures=calculateFingerCurvature(lm);
+        const avgCurv=curvatures.reduce((a,b)=>a+b,0)/curvatures.length;
+        const palmIndices=[0,5,9,13,17],palmCenter=[0,0,0];
+        for(const i of palmIndices){palmCenter[0]+=lm[i][0];palmCenter[1]+=lm[i][1];palmCenter[2]+=lm[i][2];}
+        palmCenter[0]/=5;palmCenter[1]/=5;palmCenter[2]/=5;
+        const tipDists=tipIndices.map(i=>vec3Norm(vec3Sub(lm[i],palmCenter)));
+        const avgTipDist=tipDists.reduce((a,b)=>a+b,0)/tipDists.length;
+        return [1.0-Math.min(avgDist*10,1.0), avgCurv, 1.0-Math.min(avgTipDist*5,1.0)];
+    }
+
+    function calculateTapFeatures(lm) {
+        const curvatures=calculateFingerCurvature(lm);
+        const extended=calculateFingerExtended(lm);
+        const indexExt=extended[1];
+        const otherExt=(extended[0]+extended[2]+extended[3]+extended[4])/4;
+        const palmIndices=[0,5,9,13,17],palmCenter=[0,0,0];
+        for(const i of palmIndices){palmCenter[0]+=lm[i][0];palmCenter[1]+=lm[i][1];palmCenter[2]+=lm[i][2];}
+        palmCenter[0]/=5;palmCenter[1]/=5;palmCenter[2]/=5;
+        const dist=vec3Norm(vec3Sub(lm[8],palmCenter));
+        return [curvatures[1], Math.abs(indexExt-otherExt), Math.min(dist*5,1.0)];
+    }
+
+    function calculateDynamicFeatures(lm, history) {
+        const recentHistory=history.slice(-5);
+        if(recentHistory.length<2) return new Array(8).fill(0);
+        try{
+            const oldWrist=recentHistory[0][0],newWrist=recentHistory[recentHistory.length-1][0];
+            const velocity=[(newWrist[0]-oldWrist[0])/recentHistory.length,(newWrist[1]-oldWrist[1])/recentHistory.length,(newWrist[2]-oldWrist[2])/recentHistory.length];
+            let acceleration=[0,0,0];
+            if(recentHistory.length>=3){
+                const velocities=[];
+                for(let i=1;i<recentHistory.length;i++) velocities.push(vec3Sub(recentHistory[i][0],recentHistory[i-1][0]));
+                if(velocities.length>=2) acceleration=vec3Sub(velocities[velocities.length-1],velocities[velocities.length-2]);
+            }
+            const oldIndex=recentHistory[0][8],newIndex=recentHistory[recentHistory.length-1][8];
+            const indexVelocity=vec3Norm(vec3Sub(newIndex,oldIndex))/recentHistory.length;
+            const oldMiddle=recentHistory[0][12],newMiddle=recentHistory[recentHistory.length-1][12];
+            const middleVelocity=vec3Norm(vec3Sub(newMiddle,oldMiddle))/recentHistory.length;
+            return [...velocity,...acceleration,indexVelocity,middleVelocity];
+        }catch(e){return new Array(8).fill(0);}
+    }
+
+    function extractRuleFeatures(lm, history) {
+        if(!lm||lm.length!==21) return new Float32Array(36);
+        const features=[];
+        features.push(...calculateFingerCurvature(lm));
+        features.push(...calculateFingertipDistances(lm));
+        features.push(...calculateFingerExtended(lm));
+        features.push(...calculatePalmOrientation(lm));
+        features.push(...calculateFingerSpreads(lm));
+        features.push(...calculateGrabbingFeatures(lm));
+        features.push(...calculateTapFeatures(lm));
+        if(history&&history.length>=2) features.push(...calculateDynamicFeatures(lm,history));
+        else features.push(...new Array(8).fill(0));
+        return new Float32Array(features);
+    }
+
+    function preprocessImage(video, bbox) {
+        cropCtx.drawImage(video, bbox.xMin, bbox.yMin, bbox.width, bbox.height, 0, 0, IMAGE_SIZE, IMAGE_SIZE);
+        const imgData = cropCtx.getImageData(0, 0, IMAGE_SIZE, IMAGE_SIZE).data;
+        const float32Data = new Float32Array(3 * IMAGE_SIZE * IMAGE_SIZE);
+        const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
+        for (let i = 0; i < IMAGE_SIZE * IMAGE_SIZE; i++) {
+            let r = imgData[i * 4] / 255.0, g = imgData[i * 4 + 1] / 255.0, b = imgData[i * 4 + 2] / 255.0;
+            float32Data[i] = (r - mean[0]) / std[0];
+            float32Data[IMAGE_SIZE * IMAGE_SIZE + i] = (g - mean[1]) / std[1];
+            float32Data[2 * IMAGE_SIZE * IMAGE_SIZE + i] = (b - mean[2]) / std[2];
+        }
+        return float32Data;
+    }
+
+    async function initModel() {
+        const indicator = document.getElementById('gesture-indicator');
+        indicator.innerText = "⏳ 正在下载AI模型...";
+        try {
+            session = await ort.InferenceSession.create('./model.onnx', { executionProviders: ['webgl', 'wasm'] });
+            isModelLoaded = true;
+            indicator.innerText = "✅ 模型就绪！把手放到摄像头前";
+        } catch (e) {
+            indicator.innerText = "❌ 模型加载失败: " + e;
+            console.error('Model load failed:', e);
+        }
+    }
+
+    async function runInference(results) {
+        if (!isModelLoaded || !results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+            const indicator = document.getElementById('gesture-indicator');
+            if (isModelLoaded) indicator.innerText = "🔍 请将手放到摄像头前";
+            return;
+        }
+        const landmarks = results.multiHandLandmarks[0];
+        const lm21x3 = landmarks.map(lm => [lm.x, lm.y, lm.z]);
+        let xMin=1,yMin=1,xMax=0,yMax=0;
+        const flatLandmarks = new Float32Array(63);
+        landmarks.forEach((lm, index) => {
+            flatLandmarks[index*3]=lm.x; flatLandmarks[index*3+1]=lm.y; flatLandmarks[index*3+2]=lm.z;
+            xMin=Math.min(xMin,lm.x); yMin=Math.min(yMin,lm.y); xMax=Math.max(xMax,lm.x); yMax=Math.max(yMax,lm.y);
+        });
+        const videoElement = document.getElementById('inputVideo');
+        const vw=videoElement.videoWidth, vh=videoElement.videoHeight;
+        const bbox={xMin:Math.max(0,xMin*vw-20),yMin:Math.max(0,yMin*vh-20),width:(xMax-xMin)*vw+40,height:(yMax-yMin)*vh+40};
+        const imgData = preprocessImage(videoElement, bbox);
+        landmarkHistory.push(lm21x3);
+        if(landmarkHistory.length>60) landmarkHistory=landmarkHistory.slice(-60);
+        const ruleFeatures = extractRuleFeatures(lm21x3, landmarkHistory);
+        bufferLandmarks.push(flatLandmarks); bufferImages.push(imgData); bufferRules.push(ruleFeatures);
+        if(bufferLandmarks.length>NUM_FRAMES){ bufferLandmarks.shift(); bufferImages.shift(); bufferRules.shift(); }
+        const now=performance.now();
+        if(bufferLandmarks.length===NUM_FRAMES && (now-lastInferTime>300)){
+            lastInferTime=now; inferCount++;
+            const lmTensorData=new Float32Array(NUM_FRAMES*63);
+            const imgTensorData=new Float32Array(NUM_FRAMES*3*IMAGE_SIZE*IMAGE_SIZE);
+            const ruleTensorData=new Float32Array(NUM_FRAMES*36);
+            for(let i=0;i<NUM_FRAMES;i++){ lmTensorData.set(bufferLandmarks[i],i*63); imgTensorData.set(bufferImages[i],i*3*IMAGE_SIZE*IMAGE_SIZE); ruleTensorData.set(bufferRules[i],i*36); }
+            const feeds={
+                'lm_input':new ort.Tensor('float32',lmTensorData,[1,NUM_FRAMES,63]),
+                'img_input':new ort.Tensor('float32',imgTensorData,[1,NUM_FRAMES,3,IMAGE_SIZE,IMAGE_SIZE]),
+                'rule_input':new ort.Tensor('float32',ruleTensorData,[1,NUM_FRAMES,36])
+            };
+            try{
+                const outputData=await session.run(feeds);
+                const logits=outputData.output.data;
+                const maxLogit=Math.max(...logits);
+                const expLogits=Array.from(logits).map(v=>Math.exp(v-maxLogit));
+                const sumExp=expLogits.reduce((a,b)=>a+b,0);
+                const probs=expLogits.map(v=>v/sumExp);
+                let maxIndex=0,maxProb=probs[0];
+                for(let i=1;i<probs.length;i++){ if(probs[i]>maxProb){maxProb=probs[i];maxIndex=i;} }
+                updateGestureState(CLASSES[maxIndex], maxProb);
+            }catch(e){console.error('Inference failed:',e);}
+        }
+    }
+
+    async function startML() {
+        const videoElement = document.getElementById('inputVideo');
+        const hands = new Hands({locateFile:(file)=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`});
+        hands.setOptions({maxNumHands:1,modelComplexity:0,minDetectionConfidence:0.6,minTrackingConfidence:0.5});
+        hands.onResults(runInference);
+        try{await hands.initialize();}catch(e){document.getElementById('gesture-indicator').innerText="❌ 手势引擎初始化失败";return;}
+        await initModel();
+        let processing=false;
+        const camera=new Camera(videoElement,{onFrame:async()=>{if(processing)return;if(videoElement.videoWidth>0&&videoElement.videoHeight>0){processing=true;try{await hands.send({image:videoElement});}catch(e){}processing=false;}},width:640,height:480});
+        camera.start();
+    }
+    </script>
+
+    <!-- Phaser 3 Game -->
+    <script src="game.js"></script>
+</body>
+</html>
